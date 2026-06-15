@@ -79,25 +79,62 @@ public class LoanImportHandler implements ImportHandler {
         List<LoanTransactionData> loanRepayments = new ArrayList<>();
         List<DisbursementData> disbursalDates = new ArrayList<>();
         List<String> statuses = new ArrayList<>();
-        readExcelFile(workbook, loans, approvalDates, loanRepayments, disbursalDates, statuses, locale, dateFormat);
-        return importEntity(workbook, loans, approvalDates, loanRepayments, disbursalDates, statuses, dateFormat);
+        int readFailures = readExcelFile(workbook, loans, approvalDates, loanRepayments, disbursalDates, statuses, locale, dateFormat);
+        Count count = importEntity(workbook, loans, approvalDates, loanRepayments, disbursalDates, statuses, dateFormat);
+        // Rows that failed during the read phase (e.g. malformed cells) are written straight to the sheet
+        // and never reach importEntity, so fold them into the error total for an accurate failure count.
+        return Count.instance(count.getSuccessCount(), count.getErrorCount() + readFailures);
     }
 
-    private void readExcelFile(final Workbook workbook, final List<LoanAccountData> loans, final List<LoanApprovalData> approvalDates,
+    private int readExcelFile(final Workbook workbook, final List<LoanAccountData> loans, final List<LoanApprovalData> approvalDates,
             final List<LoanTransactionData> loanRepayments, final List<DisbursementData> disbursalDates, List<String> statuses,
             final String locale, final String dateFormat) {
         Sheet loanSheet = workbook.getSheet(TemplatePopulateImportConstants.LOANS_SHEET_NAME);
         Integer noOfEntries = ImportHandlerUtils.getNumberOfRows(loanSheet, TemplatePopulateImportConstants.FIRST_COLUMN_INDEX);
+        int readFailures = 0;
         for (int rowIndex = 1; rowIndex <= noOfEntries; rowIndex++) {
             Row row;
             row = loanSheet.getRow(rowIndex);
             if (ImportHandlerUtils.isNotImported(row, LoanConstants.STATUS_COL)) {
-                loans.add(readLoan(workbook, row, statuses, locale, dateFormat));
-                approvalDates.add(readLoanApproval(row, locale, dateFormat));
-                disbursalDates.add(readDisbursalData(row, locale, dateFormat));
-                loanRepayments.add(readLoanRepayment(workbook, row, locale, dateFormat));
+                // Read each row defensively: a single malformed cell (e.g. a date typed as text) must not
+                // abort the whole import. Capture list sizes so a partial add can be rolled back to keep the
+                // parallel lists (loans/approvals/disbursals/repayments/statuses) aligned by index.
+                int sLoans = loans.size();
+                int sApprovals = approvalDates.size();
+                int sDisbursals = disbursalDates.size();
+                int sRepayments = loanRepayments.size();
+                int sStatuses = statuses.size();
+                try {
+                    loans.add(readLoan(workbook, row, statuses, locale, dateFormat));
+                    approvalDates.add(readLoanApproval(row, locale, dateFormat));
+                    disbursalDates.add(readDisbursalData(row, locale, dateFormat));
+                    loanRepayments.add(readLoanRepayment(workbook, row, locale, dateFormat));
+                } catch (RuntimeException ex) {
+                    log.error("Problem occurred reading loan import row {}", rowIndex, ex);
+                    if (loans.size() > sLoans) {
+                        loans.subList(sLoans, loans.size()).clear();
+                    }
+                    if (approvalDates.size() > sApprovals) {
+                        approvalDates.subList(sApprovals, approvalDates.size()).clear();
+                    }
+                    if (disbursalDates.size() > sDisbursals) {
+                        disbursalDates.subList(sDisbursals, disbursalDates.size()).clear();
+                    }
+                    if (loanRepayments.size() > sRepayments) {
+                        loanRepayments.subList(sRepayments, loanRepayments.size()).clear();
+                    }
+                    if (statuses.size() > sStatuses) {
+                        statuses.subList(sStatuses, statuses.size()).clear();
+                    }
+                    Cell statusCell = row.createCell(LoanConstants.STATUS_COL);
+                    statusCell.setCellValue(TemplatePopulateImportConstants.STATUS_CREATION_FAILED);
+                    statusCell.setCellStyle(ImportHandlerUtils.getCellStyle(workbook, IndexedColors.RED));
+                    row.createCell(LoanConstants.FAILURE_REPORT_COL).setCellValue(ImportHandlerUtils.getErrorMessage(ex));
+                    readFailures++;
+                }
             }
         }
+        return readFailures;
 
     }
 
@@ -149,12 +186,22 @@ public class LoanImportHandler implements ImportHandler {
         Long loanOfficerId = ImportHandlerUtils.getIdByName(workbook.getSheet(TemplatePopulateImportConstants.STAFF_SHEET_NAME),
                 loanOfficerName);
         LocalDate submittedOnDate = ImportHandlerUtils.readAsDate(LoanConstants.SUBMITTED_ON_DATE_COL, row);
+        // The loan's expected disbursement date must be the Disbursed Date (>= approval date), not the
+        // submitted-on date - otherwise approval fails with "expected disbursement date should be on or
+        // after the approval date" whenever the loan is approved after it was submitted.
+        LocalDate disbursedDate = ImportHandlerUtils.readAsDate(LoanConstants.DISBURSED_DATE_COL, row);
+        LocalDate expectedDisbursementDate = disbursedDate != null ? disbursedDate : submittedOnDate;
         String fundName = ImportHandlerUtils.readAsString(LoanConstants.FUND_NAME_COL, row);
         Long fundId;
         if (fundName == null) {
             fundId = null;
         } else {
             fundId = ImportHandlerUtils.getIdByName(workbook.getSheet(TemplatePopulateImportConstants.EXTRAS_SHEET_NAME), fundName);
+        }
+        // getIdByName returns 0 (not null) when the fund name is blank/unmatched; fund is optional, so a
+        // 0 must be sent as null - otherwise loan creation fails with "fundId must be greater than 0".
+        if (fundId != null && fundId == 0L) {
+            fundId = null;
         }
 
         BigDecimal principal = null;
@@ -237,8 +284,19 @@ public class LoanImportHandler implements ImportHandler {
 
         String loanRepaymentScheduleTransactionProcessorStrategy = ImportHandlerUtils.readAsString(LoanConstants.REPAYMENT_STRATEGY_COL,
                 row);
-        LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = loanRepaymentScheduleTransactionProcessorFactory
-                .determineProcessor(loanRepaymentScheduleTransactionProcessorStrategy);
+        // determineProcessor throws LoanTransactionProcessingStrategyNotFoundException for an unrecognised
+        // value. The Excel data-validation list for this column is built from strategy names that contain
+        // commas (e.g. "Penalties, Fees, Interest, Principal order"), so Excel splits the dropdown and users
+        // commonly end up with a fragment ("Penalties") or a blank cell. Swallow the exception and fall back
+        // to the standard strategy below instead of aborting the entire import.
+        LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = null;
+        try {
+            loanRepaymentScheduleTransactionProcessor = loanRepaymentScheduleTransactionProcessorFactory
+                    .determineProcessor(loanRepaymentScheduleTransactionProcessorStrategy);
+        } catch (RuntimeException e) {
+            log.warn("Unrecognised repayment strategy '{}' in loan import row {}; defaulting to mifos-standard-strategy",
+                    loanRepaymentScheduleTransactionProcessorStrategy, row.getRowNum());
+        }
 
         String repaymentStrategyCode = "mifos-standard-strategy";
 
@@ -346,8 +404,9 @@ public class LoanImportHandler implements ImportHandler {
                         clientOrGroupName);
                 return LoanAccountData.importInstanceIndividual(loanTypeEnumOption, clientId, productId, loanOfficerId, submittedOnDate,
                         fundId, principal, numberOfRepayments, repaidEvery, repaidEveryFrequencyEnums, loanTerm, loanTermFrequencyEnum,
-                        nominalInterestRate, submittedOnDate, amortizationEnumOption, interestMethodEnum, interestCalculationPeriodEnum,
-                        arrearsTolerance, repaymentStrategyCode, graceOnPrincipalPayment, graceOnInterestPayment, graceOnInterestCharged,
+                        nominalInterestRate, expectedDisbursementDate, amortizationEnumOption, interestMethodEnum,
+                        interestCalculationPeriodEnum, arrearsTolerance, repaymentStrategyCode, graceOnPrincipalPayment,
+                        graceOnInterestPayment, graceOnInterestCharged,
                         interestChargedFromDate, firstRepaymentOnDate, row.getRowNum(), externalId, null, charges, linkAccountId, locale,
                         dateFormat, loanCollateralManagementData, null, null);
             } else if (loanType.equals("jlg")) {
@@ -355,8 +414,9 @@ public class LoanImportHandler implements ImportHandler {
                         clientOrGroupName);
                 return LoanAccountData.importInstanceIndividual(loanTypeEnumOption, clientId, productId, loanOfficerId, submittedOnDate,
                         fundId, principal, numberOfRepayments, repaidEvery, repaidEveryFrequencyEnums, loanTerm, loanTermFrequencyEnum,
-                        nominalInterestRate, submittedOnDate, amortizationEnumOption, interestMethodEnum, interestCalculationPeriodEnum,
-                        arrearsTolerance, repaymentStrategyCode, graceOnPrincipalPayment, graceOnInterestPayment, graceOnInterestCharged,
+                        nominalInterestRate, expectedDisbursementDate, amortizationEnumOption, interestMethodEnum,
+                        interestCalculationPeriodEnum, arrearsTolerance, repaymentStrategyCode, graceOnPrincipalPayment,
+                        graceOnInterestPayment, graceOnInterestCharged,
                         interestChargedFromDate, firstRepaymentOnDate, row.getRowNum(), externalId, groupId, charges, linkAccountId, locale,
                         dateFormat, null, null, null);
             } else {
@@ -364,7 +424,7 @@ public class LoanImportHandler implements ImportHandler {
                         .getIdByName(workbook.getSheet(TemplatePopulateImportConstants.GROUP_SHEET_NAME), clientOrGroupName);
                 return LoanAccountData.importInstanceGroup(loanTypeEnumOption, groupIdforGroupLoan, productId, loanOfficerId,
                         submittedOnDate, fundId, principal, numberOfRepayments, repaidEvery, repaidEveryFrequencyEnums, loanTerm,
-                        loanTermFrequencyEnum, nominalInterestRate, submittedOnDate, amortizationEnumOption, interestMethodEnum,
+                        loanTermFrequencyEnum, nominalInterestRate, expectedDisbursementDate, amortizationEnumOption, interestMethodEnum,
                         interestCalculationPeriodEnum, arrearsTolerance, repaymentStrategyCode, graceOnPrincipalPayment,
                         graceOnInterestPayment, graceOnInterestCharged, interestChargedFromDate, firstRepaymentOnDate, row.getRowNum(),
                         externalId, linkAccountId, locale, dateFormat, null);
